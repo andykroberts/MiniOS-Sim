@@ -1,0 +1,9 @@
+# Compiled executable
+minios
+
+# Object files
+*.o
+
+# Temporary files
+*.tmp
+*~
