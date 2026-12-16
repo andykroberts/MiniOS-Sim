@@ -8,7 +8,8 @@
 #define BLOCKED 1
 #define DONE 2
 #define NEW 3
-
+#define RUNNING 4
+int scheduler_csv_mode = 0;
 int load_workload(const char *filename,
                   Process processes[],
                   int *count)
@@ -55,6 +56,8 @@ int load_workload(const char *filename,
         token = strtok(NULL, " \t\r\n");
         if (!token) goto invalid;
         proc.priority = atoi(token);
+        proc.original_priority = proc.priority;
+        proc.current_priority = proc.priority;
 
         while ((token = strtok(NULL, " \t\r\n")) != NULL) {
             if (proc.burst_count >= MAX_BURSTS)
@@ -77,6 +80,7 @@ int load_workload(const char *filename,
         proc.response = -1;
         proc.ready_since = proc.arrival;
         proc.state = NEW;
+        proc.ready_wait_total = 0;
 
         processes[(*count)++] = proc;
     }
@@ -102,9 +106,10 @@ int run_fcfs(const char *filename)
     int time = 0;
     int completed = 0;
 
+    if (!scheduler_csv_mode) {
     printf("\nFCFS CPU Scheduling\n");
     printf("Gantt Chart:\n");
-
+}
     while (completed < count) {
 
         /* Move arrived and unblocked processes to READY */
@@ -120,7 +125,8 @@ int run_fcfs(const char *filename)
         /* Select earliest process in the READY queue */
         int selected = -1;
 
-        for (int i = 0; i < count; i++) {
+    
+    for (int i = 0; i < count; i++) {
             Process *p = &processes[i];
 
             if (p->state != READY)
@@ -477,6 +483,339 @@ int run_srtf(const char *filename)
         printf("%s\t%d\t%d\t\t%d\t\t%d\t%d\n",
                p->pid, p->arrival, p->completion,
                p->turnaround, p->waiting, p->response);
+    }
+
+    return 0;
+}
+
+
+int run_priority(const char *filename)
+{
+    Process processes[MAX_PROCESSES];
+    int count = 0;
+
+    if (load_workload(filename, processes, &count) != 0)
+        return 1;
+
+    int time = 0;
+    int completed = 0;
+    int running = -1;
+
+    for (int i = 0; i < count; i++) {
+        processes[i].ready_wait_total = 0;
+        processes[i].remaining = 0;
+        processes[i].first_start = -1;
+        processes[i].response = -1;
+        processes[i].current_priority =
+            processes[i].original_priority;
+    }
+
+    char last_label[MAX_PID_LENGTH];
+    int segment_start = 0;
+    int segment_open = 0;
+
+    printf("\nPreemptive Priority with Aging\n");
+    printf("Aging interval: 5 READY ticks\n");
+    printf("Gantt Chart:\n");
+
+    while (completed < count) {
+
+        /* Admit arrivals and completed I/O operations. */
+        for (int i = 0; i < count; i++) {
+            Process *p = &processes[i];
+
+            if ((p->state == NEW || p->state == BLOCKED) &&
+                p->ready_since <= time) {
+                p->state = READY;
+                p->ready_since = time;
+            }
+        }
+
+        /* Select the best READY process. */
+        int best = -1;
+        int best_priority = 0;
+
+        for (int i = 0; i < count; i++) {
+            Process *p = &processes[i];
+
+            if (p->state != READY)
+                continue;
+
+            int ready_time =
+                p->ready_wait_total + time - p->ready_since;
+
+            int effective_priority =
+                p->original_priority - ready_time / 5;
+
+            if (effective_priority < 0)
+                effective_priority = 0;
+
+            if (best == -1 ||
+                effective_priority < best_priority ||
+                (effective_priority == best_priority &&
+                 (p->ready_since < processes[best].ready_since ||
+                  (p->ready_since == processes[best].ready_since &&
+                   strcmp(p->pid, processes[best].pid) < 0)))) {
+
+                best = i;
+                best_priority = effective_priority;
+            }
+        }
+
+        /* Preempt only when a strictly higher priority is READY. */
+        if (running != -1 && best != -1 &&
+            best_priority < processes[running].current_priority) {
+
+            processes[running].state = READY;
+            processes[running].ready_since = time;
+            running = -1;
+        }
+
+        /* Dispatch if the CPU is free. */
+        if (running == -1 && best != -1) {
+            Process *p = &processes[best];
+
+            p->ready_wait_total += time - p->ready_since;
+            p->current_priority = best_priority;
+            p->state = RUNNING;
+
+            running = best;
+        }
+
+        /* Track Gantt chart segments. */
+        char current_label[MAX_PID_LENGTH];
+
+        if (running == -1)
+            strcpy(current_label, "IDLE");
+        else
+            strcpy(current_label, processes[running].pid);
+
+        if (!segment_open) {
+            strcpy(last_label, current_label);
+            segment_start = time;
+            segment_open = 1;
+        } else if (strcmp(last_label, current_label) != 0) {
+            printf("| %s %d-%d ",
+                   last_label, segment_start, time);
+
+            strcpy(last_label, current_label);
+            segment_start = time;
+        }
+
+        /* Advance the simulation by one CPU tick. */
+        if (running == -1) {
+            time++;
+            continue;
+        }
+
+        Process *p = &processes[running];
+
+        if (p->first_start == -1) {
+            p->first_start = time;
+            p->response = time - p->arrival;
+        }
+
+        if (p->remaining == 0)
+            p->remaining = p->bursts[p->current_burst];
+
+        p->remaining--;
+        time++;
+
+        /* Handle completion of a CPU burst. */
+        if (p->remaining == 0) {
+
+            p->current_burst++;
+
+            /* All CPU and I/O bursts are complete. */
+            if (p->current_burst >= p->burst_count) {
+                p->state = DONE;
+                p->completion = time;
+                p->turnaround = time - p->arrival;
+                p->waiting = p->ready_wait_total;
+
+                completed++;
+                running = -1;
+            } else {
+                /* Enter I/O, then return to READY. */
+                int io_time = p->bursts[p->current_burst];
+
+                p->current_burst++;
+                p->ready_since = time + io_time;
+                p->state = BLOCKED;
+
+                running = -1;
+            }
+        }
+    }
+
+    if (segment_open) {
+        printf("| %s %d-%d |\n\n",
+               last_label, segment_start, time);
+    }
+
+    printf("PID\tArrival\tCompletion\tTurnaround\tWaiting\tResponse\n");
+
+    for (int i = 0; i < count; i++) {
+        Process *p = &processes[i];
+
+        printf("%s\t%d\t%d\t\t%d\t\t%d\t%d\n",
+               p->pid,
+               p->arrival,
+               p->completion,
+               p->turnaround,
+               p->waiting,
+               p->response);
+    }
+
+    return 0;
+}
+int run_rr(const char *filename)
+{
+    Process processes[MAX_PROCESSES];
+    int count = 0;
+
+    const int quantum = 4;
+
+    if (load_workload(filename, processes, &count) != 0)
+        return 1;
+
+    int queue[MAX_PROCESSES];
+    int front = 0, rear = 0, size = 0;
+
+    int time = 0;
+    int completed = 0;
+    int running = -1;
+    int slice = 0;
+
+    char last_pid[MAX_PID_LENGTH] = "";
+    int segment_start = 0;
+    int segment_open = 0;
+
+    printf("\nRound Robin CPU Scheduling\n");
+    printf("Time Quantum: %d\n", quantum);
+    printf("Gantt Chart:\n");
+
+    while (completed < count) {
+
+        /* Admit arriving and unblocked processes. */
+        for (int i = 0; i < count; i++) {
+            Process *p = &processes[i];
+
+            if ((p->state == NEW || p->state == BLOCKED) &&
+                p->ready_since <= time) {
+
+                p->state = READY;
+                p->ready_since = time;
+
+                queue[rear] = i;
+                rear = (rear + 1) % MAX_PROCESSES;
+                size++;
+            }
+        }
+
+        /* Dispatch the next READY process. */
+        if (running == -1 && size > 0) {
+            running = queue[front];
+            front = (front + 1) % MAX_PROCESSES;
+            size--;
+
+            Process *p = &processes[running];
+
+            p->waiting += time - p->ready_since;
+
+            if (p->first_start == -1) {
+                p->first_start = time;
+                p->response = time - p->arrival;
+            }
+
+            if (p->remaining <= 0)
+                p->remaining = p->bursts[p->current_burst];
+
+            slice = 0;
+            p->state = RUNNING;
+        }
+
+        /* CPU idle. */
+        if (running == -1) {
+            if (segment_open) {
+                printf("| %s %d-%d ",
+                       last_pid, segment_start, time);
+                segment_open = 0;
+            }
+
+            time++;
+            continue;
+        }
+
+        Process *p = &processes[running];
+
+        /* Start or continue a Gantt chart segment. */
+        if (!segment_open || strcmp(last_pid, p->pid) != 0) {
+            if (segment_open)
+                printf("| %s %d-%d ",
+                       last_pid, segment_start, time);
+
+            strcpy(last_pid, p->pid);
+            segment_start = time;
+            segment_open = 1;
+        }
+
+        /* Execute one CPU tick. */
+        p->remaining--;
+        slice++;
+        time++;
+
+        /* CPU burst completed. */
+        if (p->remaining == 0) {
+            p->current_burst++;
+
+            if (p->current_burst >= p->burst_count) {
+                p->completion = time;
+                p->turnaround = time - p->arrival;
+                p->state = DONE;
+                completed++;
+o            } else {
+                int io_time = p->bursts[p->current_burst];
+
+                p->current_burst++;
+                p->ready_since = time + io_time;
+                p->state = BLOCKED;
+            }
+
+            running = -1;
+            slice = 0;
+        }
+
+        /* Time quantum expired: move process to READY queue. */
+        else if (slice == quantum) {
+            p->state = READY;
+            p->ready_since = time;
+
+            queue[rear] = running;
+            rear = (rear + 1) % MAX_PROCESSES;
+            size++;
+
+            running = -1;
+            slice = 0;
+        }
+    }
+
+    if (segment_open)
+        printf("| %s %d-%d |\n\n",
+               last_pid, segment_start, time);
+
+    printf("PID\tArrival\tCompletion\tTurnaround\tWaiting\tResponse\n");
+
+    for (int i = 0; i < count; i++) {
+        Process *p = &processes[i];
+
+        printf("%s\t%d\t%d\t\t%d\t\t%d\t%d\n",
+               p->pid,
+               p->arrival,
+               p->completion,
+               p->turnaround,
+               p->waiting,
+               p->response);
     }
 
     return 0;
