@@ -774,7 +774,7 @@ int run_rr(const char *filename)
                 p->turnaround = time - p->arrival;
                 p->state = DONE;
                 completed++;
-o            } else {
+            } else {
                 int io_time = p->bursts[p->current_burst];
 
                 p->current_burst++;
